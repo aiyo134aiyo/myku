@@ -1,0 +1,635 @@
+#include <string.h>
+#include <stdlib.h>
+#include <math.h>
+#include <limits.h>
+#include <stdbool.h>
+#include "../include/playerbase.h"
+
+#define MAX_ROWS 100
+#define MAX_COLS 100
+#define MAX_STEPS 20
+#define GHOST_DANGER_DIST 3  // 鬼的危险距离阈值，距离近的话要躲鬼
+#define SAFETY_THRESHOLD 2   // 剩余2回合时开始避险
+#define OPPONENT_CHASE_DIST 1 // 追击对手的距离阈值，避免浪费强化状态
+
+// 辅助函数：判断位置是否有效 - 修复地图识别问题
+bool is_valid(int x, int y, struct Player* player) {
+    return (x >= 0 && x < player->row_cnt && 
+            y >= 0 && y < player->col_cnt && 
+            player->mat[x][y] != '#');
+}
+
+// 辅助函数：计算曼哈顿距离
+int manhattan_dist(int x1, int y1, int x2, int y2) {
+    return abs(x1 - x2) + abs(y1 - y2);
+}
+
+// 节点结构用于BFS
+typedef struct {
+    int x, y;
+    int steps;
+    int first_dir; // 记录第一步的方向
+    int safety;    // 路径安全评分
+} Node;
+
+// 队列实现
+typedef struct {
+    Node data[MAX_ROWS * MAX_COLS];
+    int front, rear;
+} Queue;
+
+void queue_init(Queue* q) {
+    q->front = q->rear = 0;
+}
+
+void queue_push(Queue* q, Node node) {
+    q->data[q->rear++] = node;
+}
+
+Node queue_pop(Queue* q) {
+    return q->data[q->front++];
+}
+
+bool queue_empty(Queue* q) {
+    return q->front == q->rear;
+}
+
+// 计算位置安全评分（优化对手状态评估）
+int calculate_safety(int x, int y, struct Player* player) {
+    int safety = 0;
+    
+    // 威胁评估 - 破坏者
+    for (int i = 0; i < 2; i++) {
+        int d = manhattan_dist(x, y, player->ghost_posx[i], player->ghost_posy[i]);
+        if (d == 0) {
+            safety -= 10000; // 绝对不能与破坏者重合
+        } else if (player->your_status > 0) {
+            safety += 200 / d; // 强化状态下靠近破坏者是好事
+        } else {
+            if (d <= GHOST_DANGER_DIST) {
+                safety -= 2000 / d; // 危险距离内大幅降低安全分
+            } else {
+                safety -= 500 / d; // 较远距离适度降低
+            }
+        }
+    }
+    
+    // 优化对手状态评估
+    int d_opponent = manhattan_dist(x, y, player->opponent_posx, player->opponent_posy);
+    if (player->opponent_status > 0) { // 对手是强化状态
+        if (d_opponent == 0) {
+            if (player->your_status > 0) {
+                // 自己强化，对手强化：无事
+            } else {
+                safety -= 10000; // 自己普通，遇到强化对手：会被抢分
+            }
+        } else {
+            if (player->your_status > 0) {
+                // 自己强化，对手强化：没有收益
+            } else {
+                safety -= 1000 / d_opponent; // 普通状态下远离强化对手
+            }
+        }
+    } else { // 对手是普通状态
+        if (player->your_status > 0) {
+            // 自己强化，对手普通：可以抢分
+            safety += (d_opponent == 0) ? 10000 : (1000 / d_opponent);
+        }
+        // 双方普通状态：无事
+    }
+    
+    // 位置价值
+    if (player->mat[x][y] == 'O') safety += 500;
+    else if (player->mat[x][y] == 'o') safety += 10;
+    
+    return safety;
+}
+
+// BFS寻找最佳路径
+Node bfs_find_best_path(struct Player* player, int target_x, int target_y, bool avoid_threats) {
+    int visited[MAX_ROWS][MAX_COLS] = {0};
+    Queue q;
+    queue_init(&q);
+    
+    int dx[4] = {-1, 1, 0, 0};
+    int dy[4] = {0, 0, -1, 1};
+    
+    Node start = {player->your_posx, player->your_posy, 0, -1, 0};
+    visited[player->your_posx][player->your_posy] = 1;
+    queue_push(&q, start);
+    
+    Node best_path = {-1, -1, INT_MAX, -1, INT_MIN};
+    int min_steps = INT_MAX;
+    
+    while (!queue_empty(&q)) {
+        Node cur = queue_pop(&q);
+        
+        // 找到目标
+        if (cur.x == target_x && cur.y == target_y) {
+            if (avoid_threats) {
+                if (cur.safety > best_path.safety || 
+                   (cur.safety == best_path.safety && cur.steps < best_path.steps)) {
+                    best_path = cur;
+                }
+            } else {
+                if (cur.steps < best_path.steps) {
+                    best_path = cur;
+                }
+            }
+            continue;
+        }
+        
+        for (int i = 0; i < 4; i++) {
+            int nx = cur.x + dx[i];
+            int ny = cur.y + dy[i];
+            
+            if (!is_valid(nx, ny, player) || visited[nx][ny]) continue;
+            
+            visited[nx][ny] = 1;
+            Node next = {
+                .x = nx, 
+                .y = ny,
+                .steps = cur.steps + 1,
+                .first_dir = (cur.steps == 0) ? i : cur.first_dir,
+                .safety = cur.safety + calculate_safety(nx, ny, player)
+            };
+            
+            if (avoid_threats) {
+                bool too_close = false;
+                for (int g = 0; g < 2; g++) {
+                    if (manhattan_dist(nx, ny, player->ghost_posx[g], player->ghost_posy[g]) <= GHOST_DANGER_DIST) {
+                        too_close = true;
+                        break;
+                    }
+                }
+                
+                if (!too_close || player->your_status > 0) {
+                    queue_push(&q, next);
+                }
+            } else {
+                queue_push(&q, next);
+            }
+        }
+    }
+    
+    return best_path;
+}
+
+// 计算某个位置的出口数量（避免死胡同）
+int count_exits(int x, int y, struct Player* player) {
+    int dx[4] = {-1, 1, 0, 0};
+    int dy[4] = {0, 0, -1, 1};
+    int exit_count = 0;
+    
+    for (int i = 0; i < 4; i++) {
+        int nx = x + dx[i];
+        int ny = y + dy[i];
+        if (is_valid(nx, ny, player)) {
+            exit_count++;
+        }
+    }
+    
+    return exit_count;
+}
+
+// 寻找所有目标中的最佳目标
+struct Point find_best_target(struct Player* player, char target_type, bool avoid_threats) {
+    int best_score = INT_MIN;
+    struct Point best_target = {-1, -1};
+    
+    bool safe_environment = true;
+    for (int g = 0; g < 2; g++) {
+        if (manhattan_dist(player->your_posx, player->your_posy, 
+                          player->ghost_posx[g], player->ghost_posy[g]) <= GHOST_DANGER_DIST) {
+            safe_environment = false;
+            break;
+        }
+    }
+    if (player->opponent_status > 0) {
+        safe_environment = false;
+    }
+    
+    for (int i = 0; i < player->row_cnt; i++) {
+        for (int j = 0; j < player->col_cnt; j++) {
+            if (player->mat[i][j] == target_type) {
+                int dist = manhattan_dist(player->your_posx, player->your_posy, i, j);
+                int score = -dist * (safe_environment ? 30 : 10);
+                
+                // 考虑出口数量（避免死胡同）
+                int exits = count_exits(i, j, player);
+                score += exits * 10; // 每个出口加10分
+                
+                int safety = calculate_safety(i, j, player);
+                score += safety;
+                
+                if (avoid_threats && player->your_status <= 0) {
+                    bool too_close = false;
+                    for (int g = 0; g < 2; g++) {
+                        if (manhattan_dist(i, j, player->ghost_posx[g], player->ghost_posy[g]) <= GHOST_DANGER_DIST) {
+                            too_close = true;
+                            break;
+                        }
+                    }
+                    if (too_close) {
+                        score -= 2000;
+                    }
+                }
+                
+                if (score > best_score) {
+                    best_score = score;
+                    best_target.X = i;
+                    best_target.Y = j;
+                }
+            }
+        }
+    }
+    
+    return best_target;
+}
+
+// 寻找最近的破坏者
+struct Point find_nearest_ghost(struct Player* player) {
+    int min_dist = INT_MAX;
+    struct Point ghost = {-1, -1};
+    
+    for (int i = 0; i < 2; i++) {
+        int dist = manhattan_dist(player->your_posx, player->your_posy, 
+                                player->ghost_posx[i], player->ghost_posy[i]);
+        if (dist < min_dist) {
+            min_dist = dist;
+            ghost.X = player->ghost_posx[i];
+            ghost.Y = player->ghost_posy[i];
+        }
+    }
+    
+    return ghost;
+}
+
+// 寻找安全区域（无敌时间结束前使用）
+struct Point find_safe_haven(struct Player* player) {
+    struct Point best_point = {-1, -1};
+    int best_score = INT_MIN;
+
+    for (int i = 0; i < player->row_cnt; i++) {
+        for (int j = 0; j < player->col_cnt; j++) {
+            if (!is_valid(i, j, player)) continue;
+
+            int score = 0;
+            // 增加与鬼的距离权重
+            for (int g = 0; g < 2; g++) {
+                int d = manhattan_dist(i, j, player->ghost_posx[g], player->ghost_posy[g]);
+                score += d * 100;
+            }
+            
+            // 增加与对手的距离权重
+            if (player->opponent_status > 0) {
+                int d = manhattan_dist(i, j, player->opponent_posx, player->opponent_posy);
+                score += d * 50;
+            }
+            
+            // 原有安全评分
+            score += calculate_safety(i, j, player);
+            
+            // 增加出口数量权重
+            int exits = count_exits(i, j, player);
+            score += exits * 30; // 更高的权重避免死胡同
+
+            if (score > best_score) {
+                best_score = score;
+                best_point.X = i;
+                best_point.Y = j;
+            }
+        }
+    }
+
+    return best_point;
+}
+
+// 紧急避让：避开附近的破坏者
+struct Point avoid_ghosts(struct Player* player) {
+    int dx[4] = {-1, 1, 0, 0};
+    int dy[4] = {0, 0, -1, 1};
+    struct Point best_move = {player->your_posx, player->your_posy};
+    int best_score = INT_MIN;
+    
+    bool ghost_near = false;
+    for (int i = 0; i < 2; i++) {
+        int dist = manhattan_dist(player->your_posx, player->your_posy, 
+                                player->ghost_posx[i], player->ghost_posy[i]);
+        if (dist <= GHOST_DANGER_DIST) {
+            ghost_near = true;
+            break;
+        }
+    }
+    
+    if (!ghost_near) {
+        return best_move;
+    }
+    
+    for (int i = 0; i < 4; i++) {
+        int nx = player->your_posx + dx[i];
+        int ny = player->your_posy + dy[i];
+        
+        if (!is_valid(nx, ny, player)) continue;
+        
+        int score = 0;
+        
+        // 1. 远离破坏者（最高优先级）
+        for (int g = 0; g < 2; g++) {
+            int dist = manhattan_dist(nx, ny, player->ghost_posx[g], player->ghost_posy[g]);
+            score += dist * 300; // 提高远离鬼的权重
+        }
+        
+        // 2. 位置安全评分
+        score += calculate_safety(nx, ny, player);
+        
+        // 3. 星星价值
+        if (player->mat[nx][ny] == 'O') score += 500;
+        else if (player->mat[nx][ny] == 'o') score += 10;
+        
+        // 4. 出口数量（避免死胡同）
+        int exits = count_exits(nx, ny, player);
+        score += exits * 50;
+        
+        if (score > best_score) {
+            best_score = score;
+            best_move.X = nx;
+            best_move.Y = ny;
+        }
+    }
+    
+    return best_move;
+}
+
+// 安全移动：避开威胁同时寻找星星和开阔区域
+struct Point safe_move(struct Player* player) {
+    struct Point ghost_avoidance = avoid_ghosts(player);
+    if (ghost_avoidance.X != player->your_posx || ghost_avoidance.Y != player->your_posy) {
+        return ghost_avoidance;
+    }
+    
+    int dx[4] = {-1, 1, 0, 0};
+    int dy[4] = {0, 0, -1, 1};
+    struct Point best_move = {player->your_posx, player->your_posy};
+    int best_score = INT_MIN;
+    
+    static int last_posx = -1, last_posy = -1;
+    
+    for (int i = 0; i < 4; i++) {
+        int nx = player->your_posx + dx[i];
+        int ny = player->your_posy + dy[i];
+        
+        if (!is_valid(nx, ny, player)) continue;
+        
+        int score = calculate_safety(nx, ny, player);
+        
+        // 避免回到上一步位置
+        if (nx == last_posx && ny == last_posy) {
+            score -= 50;
+        }
+        
+        // 当前位置有星星
+        if (player->mat[nx][ny] == 'O') score += 500;
+        else if (player->mat[nx][ny] == 'o') score += 10;
+        
+        // 相邻位置有星星
+        for (int j = 0; j < 4; j++) {
+            int nnx = nx + dx[j];
+            int nny = ny + dy[j];
+            if (is_valid(nnx, nny, player)) {
+                if (player->mat[nnx][nny] == 'O') score += 100;
+                else if (player->mat[nnx][nny] == 'o') score += 5;
+            }
+        }
+        
+        // 出口数量（避免死胡同）
+        int exits = count_exits(nx, ny, player);
+        score += exits * 30;
+        
+        if (score > best_score) {
+            best_score = score;
+            best_move.X = nx;
+            best_move.Y = ny;
+        }
+    }
+    
+    last_posx = player->your_posx;
+    last_posy = player->your_posy;
+    return best_move;
+}
+
+// 判断目标是否在安全距离内
+bool is_target_reachable(struct Player* player, int target_x, int target_y, int max_dist) {
+    return manhattan_dist(player->your_posx, player->your_posy, target_x, target_y) <= max_dist;
+}
+
+void init(struct Player* player) {
+    // 初始化函数
+}
+
+struct Point walk(struct Player* player) {
+    int dx[4] = {-1, 1, 0, 0};
+    int dy[4] = {0, 0, -1, 1};
+    
+    // 0. 紧急避让：普通状态下避开相邻的破坏者
+    if (player->your_status <= 0) {
+        for (int i = 0; i < 4; i++) {
+            int nx = player->your_posx + dx[i];
+            int ny = player->your_posy + dy[i];
+            if (!is_valid(nx, ny, player)) continue;
+            
+            for (int g = 0; g < 2; g++) {
+                if (nx == player->ghost_posx[g] && ny == player->ghost_posy[g]) {
+                    return avoid_ghosts(player);
+                }
+            }
+        }
+    }
+    
+    // 1. 强化状态策略
+    if (player->your_status > 0) {
+        int remaining = player->your_status; // 剩余无敌时间
+        
+        // 1.0 检查相邻的破坏者（如果相邻，则攻击）
+        for (int i = 0; i < 4; i++) {
+            int nx = player->your_posx + dx[i];
+            int ny = player->your_posy + dy[i];
+            if (!is_valid(nx, ny, player)) continue;
+
+            for (int g = 0; g < 2; g++) {
+                if (nx == player->ghost_posx[g] && ny == player->ghost_posy[g]) {
+                    return (struct Point){nx, ny};
+                }
+            }
+        }
+
+        // 1.1 检查相邻的普通状态对手
+        if (player->opponent_status == 0) {
+            for (int i = 0; i < 4; i++) {
+                int nx = player->your_posx + dx[i];
+                int ny = player->your_posy + dy[i];
+                if (!is_valid(nx, ny, player)) continue;
+
+                if (nx == player->opponent_posx && ny == player->opponent_posy) {
+                    return (struct Point){nx, ny};
+                }
+            }
+        }
+        
+        // 1.2 无敌时间即将结束：寻找安全区域避险
+        if (remaining <= SAFETY_THRESHOLD) {
+            struct Point safe_target = find_safe_haven(player);
+            if (safe_target.X != -1 && safe_target.Y != -1) {
+                Node result = bfs_find_best_path(player, safe_target.X, safe_target.Y, false);
+                if (result.first_dir != -1) {
+                    int nx = player->your_posx + dx[result.first_dir];
+                    int ny = player->your_posy + dy[result.first_dir];
+                    if (is_valid(nx, ny, player)) {
+                        return (struct Point){nx, ny};
+                    }
+                }
+            }
+        }
+        
+        // 1.3 智能目标选择：根据距离决定攻击对象
+        // 1.3.1 优先攻击普通状态且距离较近的对手
+        if (player->opponent_status == 0 && 
+            is_target_reachable(player, player->opponent_posx, player->opponent_posy, OPPONENT_CHASE_DIST)) {
+            
+            Node result = bfs_find_best_path(player, player->opponent_posx, player->opponent_posy, false);
+            if (result.first_dir != -1) {
+                int nx = player->your_posx + dx[result.first_dir];
+                int ny = player->your_posy + dy[result.first_dir];
+                if (is_valid(nx, ny, player)) {
+                    return (struct Point){nx, ny};
+                }
+            }
+        }
+        
+        // 1.3.2 其次攻击距离较近的破坏者
+        struct Point ghost = find_nearest_ghost(player);
+        if (is_target_reachable(player, ghost.X, ghost.Y, GHOST_DANGER_DIST)) {
+            Node result = bfs_find_best_path(player, ghost.X, ghost.Y, false);
+            if (result.first_dir != -1) {
+                int nx = player->your_posx + dx[result.first_dir];
+                int ny = player->your_posy + dy[result.first_dir];
+                if (is_valid(nx, ny, player)) {
+                    return (struct Point){nx, ny};
+                }
+            }
+        }
+        
+        // 1.4 检查相邻的超级星
+        for (int i = 0; i < 4; i++) {
+            int nx = player->your_posx + dx[i];
+            int ny = player->your_posy + dy[i];
+            if (!is_valid(nx, ny, player)) continue;
+            
+            if (player->mat[nx][ny] == 'O') {
+                return (struct Point){nx, ny};
+            }
+        }
+        
+        // 1.5 寻找最佳超级星
+        struct Point super_star = find_best_target(player, 'O', true);
+        if (super_star.X != -1) {
+            Node result = bfs_find_best_path(player, super_star.X, super_star.Y, true);
+            if (result.first_dir != -1) {
+                int nx = player->your_posx + dx[result.first_dir];
+                int ny = player->your_posy + dy[result.first_dir];
+                if (is_valid(nx, ny, player)) {
+                    return (struct Point){nx, ny};
+                }
+            }
+        }
+        
+        // 1.6 寻找最佳普通星
+        struct Point star = find_best_target(player, 'o', true);
+        if (star.X != -1) {
+            Node result = bfs_find_best_path(player, star.X, star.Y, true);
+            if (result.first_dir != -1) {
+                int nx = player->your_posx + dx[result.first_dir];
+                int ny = player->your_posy + dy[result.first_dir];
+                if (is_valid(nx, ny, player)) {
+                    return (struct Point){nx, ny};
+                }
+            }
+        }
+    }
+    // 2. 普通状态策略
+    else {
+        // 2.0 检查破坏者是否接近
+        struct Point avoidance = avoid_ghosts(player);
+        if (avoidance.X != player->your_posx || avoidance.Y != player->your_posy) {
+            return avoidance;
+        }
+        
+        // 2.1 最高优先级：检查相邻的超级星（仅在安全时）
+        for (int i = 0; i < 4; i++) {
+            int nx = player->your_posx + dx[i];
+            int ny = player->your_posy + dy[i];
+            if (!is_valid(nx, ny, player)) continue;
+            
+            bool safe_position = true;
+            for (int g = 0; g < 2; g++) {
+                if (manhattan_dist(nx, ny, player->ghost_posx[g], player->ghost_posy[g]) <= GHOST_DANGER_DIST) {
+                    safe_position = false;
+                    break;
+                }
+            }
+            
+            if (safe_position && player->mat[nx][ny] == 'O') {
+                return (struct Point){nx, ny};
+            }
+        }
+        
+        // 2.2 寻找最佳超级星
+        struct Point super_star = find_best_target(player, 'O', true);
+        if (super_star.X != -1) {
+            Node result = bfs_find_best_path(player, super_star.X, super_star.Y, true);
+            if (result.first_dir != -1) {
+                int nx = player->your_posx + dx[result.first_dir];
+                int ny = player->your_posy + dy[result.first_dir];
+                if (is_valid(nx, ny, player)) {
+                    bool safe_step = true;
+                    for (int g = 0; g < 2; g++) {
+                        if (manhattan_dist(nx, ny, player->ghost_posx[g], player->ghost_posy[g]) <= GHOST_DANGER_DIST) {
+                            safe_step = false;
+                            break;
+                        }
+                    }
+                    
+                    if (safe_step) {
+                        return (struct Point){nx, ny};
+                    }
+                }
+            }
+        }
+        
+        // 2.3 寻找最佳普通星（考虑出口数量避免死胡同）
+        struct Point star = find_best_target(player, 'o', true);
+        if (star.X != -1) {
+            Node result = bfs_find_best_path(player, star.X, star.Y, true);
+            if (result.first_dir != -1) {
+                int nx = player->your_posx + dx[result.first_dir];
+                int ny = player->your_posy + dy[result.first_dir];
+                if (is_valid(nx, ny, player)) {
+                    bool safe_step = true;
+                    for (int g = 0; g < 2; g++) {
+                        if (manhattan_dist(nx, ny, player->ghost_posx[g], player->ghost_posy[g]) <= GHOST_DANGER_DIST) {
+                            safe_step = false;
+                            break;
+                        }
+                    }
+                    
+                    if (safe_step) {
+                        return (struct Point){nx, ny};
+                    }
+                }
+            }
+        }
+    }
+    
+    // 3. 后备策略：安全移动（避开威胁同时寻找星星和开阔区域）
+    return safe_move(player);
+}
